@@ -5,6 +5,18 @@ No "second build" or .01 steps. Major bump (X.0) for big changes.
 The version shown in the launcher's title bar comes from "toolkitVersion" in
 iDezign_Versions.json - bump it there with every change.
 
+v4.4 - 2026-12-03 - Reset to OOBE: removes one-user apps up front; retry cap 8 -> 20
+  * v4.3 was confirmed on a Windows 10 Pro POS machine, but it took six
+    sysprep attempts: sysprep names only ONE blocking app per attempt
+    (Lexmark Printer Home, Winget source, Cross Device, new Outlook, HP
+    Printer Control).
+  * Before the first attempt, Reset now finds every app that is installed
+    for a user but not provisioned for all users and removes them in one
+    pass. Frameworks, resource, system and non-removable packages are
+    left alone.
+  * The retry loop stays as the safety net (it still handles provisioned
+    apps that were updated for one user) and its cap is raised to 20.
+
 v4.3 - 2026-12-03 - Reset to OOBE: no more false "completed successfully"; fixes the usual blocker and retries
   * sysprep /quiet exits with code 0 even when it fails, so the tool said
     "sysprep completed successfully" on a machine that was never reset
