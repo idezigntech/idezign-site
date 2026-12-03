@@ -48,7 +48,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 $ErrorActionPreference = 'Continue'
 
 # Version stamp - bumped when behavior changes. Shown in console banner.
-$ScriptVersion = '2026.11.09-reset-v1.2-run-history'
+$ScriptVersion = '2026.12.03-reset-v1.3-verify-and-retry'
 
 $ScriptPath = $MyInvocation.MyCommand.Path
 
@@ -470,31 +470,123 @@ try {
     }
 } catch { }
 
-# Use the timeout-aware launcher if available, with a 60-min cap.
-# Sysprep that takes longer than that is almost certainly stuck.
-$rc = $null
-if (Get-Command Start-ProcessWithTimeout -ErrorAction SilentlyContinue) {
-    Write-Host "  Launching sysprep (60-minute timeout)..." -ForegroundColor Yellow
-    $rc = Start-ProcessWithTimeout -FilePath $sysprepExe `
-            -ArgumentList @('/oobe','/generalize','/shutdown','/quiet') `
-            -TimeoutMinutes 60 -Label 'sysprep' -NoNewWindow $false
-} else {
-    Write-Host "  Launching sysprep (no timeout protection)..." -ForegroundColor Yellow
+# v4.3: sysprep /quiet exits with code 0 even when it FAILS (the error only
+# goes to setuperr.log), so the old "exit code 0 = success" check told the
+# tech "completed successfully" on a machine that was never reset. Success is
+# now judged by Windows' own image state, and the usual failure - an app
+# installed for one user but not provisioned for all users - is fixed and
+# sysprep retried automatically.
+$idzErrLog   = "$env:SystemRoot\System32\Sysprep\Panther\setuperr.log"
+$idzStateKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State'
+function Get-IdzImageState {
+    try { return [string](Get-ItemProperty -Path $idzStateKey -Name ImageState -ErrorAction Stop).ImageState } catch { return '' }
+}
+function Get-IdzNewErrLines {
+    param([int]$SkipLines)
     try {
-        $p = Start-Process -FilePath $sysprepExe `
-                -ArgumentList '/oobe','/generalize','/shutdown','/quiet' `
-                -Wait -PassThru
-        $rc = $p.ExitCode
-    } catch {
-        Write-Host "  ERROR launching sysprep: $($_.Exception.Message)" -ForegroundColor Red
-        $rc = -2
+        if (-not (Test-Path -LiteralPath $idzErrLog)) { return @() }
+        $all = @(Get-Content -LiteralPath $idzErrLog -ErrorAction Stop)
+        if ($all.Count -le $SkipLines) { return @() }
+        return @($all[$SkipLines..($all.Count - 1)])
+    } catch { return @() }
+}
+
+$rc = $null
+$idzReset = $false          # true once Windows reports the image as generalized
+$idzMaxTries = 8
+$idzRemovedPkgs = @()
+for ($idzTry = 1; $idzTry -le $idzMaxTries; $idzTry++) {
+    $idzSkip = 0
+    try { if (Test-Path -LiteralPath $idzErrLog) { $idzSkip = @(Get-Content -LiteralPath $idzErrLog -ErrorAction Stop).Count } } catch { }
+
+    if (Get-Command Start-ProcessWithTimeout -ErrorAction SilentlyContinue) {
+        Write-Host "  Launching sysprep (attempt $idzTry, 60-minute timeout)..." -ForegroundColor Yellow
+        $rc = Start-ProcessWithTimeout -FilePath $sysprepExe `
+                -ArgumentList @('/oobe','/generalize','/shutdown','/quiet') `
+                -TimeoutMinutes 60 -Label 'sysprep' -NoNewWindow $false
+    } else {
+        Write-Host "  Launching sysprep (attempt $idzTry, no timeout protection)..." -ForegroundColor Yellow
+        try {
+            $p = Start-Process -FilePath $sysprepExe `
+                    -ArgumentList '/oobe','/generalize','/shutdown','/quiet' `
+                    -Wait -PassThru
+            $rc = $p.ExitCode
+        } catch {
+            Write-Host "  ERROR launching sysprep: $($_.Exception.Message)" -ForegroundColor Red
+            $rc = -2
+        }
+    }
+    if ($rc -eq -1 -or $rc -eq -2) { break }
+
+    # Did Windows actually get generalized? A normal running install reads
+    # IMAGE_STATE_COMPLETE; a successful /generalize /oobe leaves
+    # IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE. Anything else is not success.
+    Start-Sleep -Seconds 3
+    $idzState = Get-IdzImageState
+    if ($idzState -eq 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') { $idzReset = $true; break }
+    if ($idzState -eq 'IMAGE_STATE_UNDEPLOYABLE') {
+        Write-Host ""
+        Write-Host "  sysprep FAILED part-way through (image state: UNDEPLOYABLE)." -ForegroundColor Red
+        Write-Host "  Windows is half-generalized; re-running usually will not fix this. Check setuperr.log." -ForegroundColor Yellow
+        Get-IdzNewErrLines -SkipLines $idzSkip | Select-Object -Last 12 | ForEach-Object { Write-Host "    $_" -ForegroundColor Yellow }
+        $rc = -3
+        break
+    }
+
+    # Not reset. Read what sysprep wrote and try to fix it.
+    $idzNew = @(Get-IdzNewErrLines -SkipLines $idzSkip)
+    $idzPkgs = @()
+    foreach ($ln in $idzNew) {
+        if ($ln -match 'Package\s+(\S+)\s+was installed for a user, but not provisioned for all users') { $idzPkgs += $Matches[1] }
+    }
+    $idzPkgs = @($idzPkgs | Select-Object -Unique | Where-Object { $idzRemovedPkgs -notcontains $_ })
+    if ($idzPkgs.Count -eq 0) {
+        Write-Host ""
+        Write-Host "  sysprep did NOT reset this machine (image state: $idzState)." -ForegroundColor Red
+        if ($idzNew.Count -gt 0) {
+            Write-Host "  What sysprep reported:" -ForegroundColor Yellow
+            $idzNew | Select-Object -Last 12 | ForEach-Object { Write-Host "    $_" -ForegroundColor Yellow }
+        } else {
+            Write-Host "  sysprep wrote nothing new to $idzErrLog." -ForegroundColor Yellow
+        }
+        $rc = -3
+        break
+    }
+    Write-Host "  sysprep refused: $($idzPkgs.Count) app(s) installed for one user only. Removing and retrying..." -ForegroundColor Yellow
+    foreach ($pk in $idzPkgs) {
+        $idzRemovedPkgs += $pk
+        try {
+            Remove-AppxPackage -Package $pk -AllUsers -ErrorAction Stop
+            Write-Host "    - removed $pk" -ForegroundColor DarkGray
+        } catch {
+            try { Get-AppxPackage -AllUsers | Where-Object { $_.PackageFullName -eq $pk } | Remove-AppxPackage -AllUsers -ErrorAction Stop; Write-Host "    - removed $pk" -ForegroundColor DarkGray }
+            catch { Write-Host "    ! could not remove $pk - $($_.Exception.Message)" -ForegroundColor DarkYellow }
+        }
+    }
+    if ($idzTry -eq $idzMaxTries) {
+        Write-Host "  Still failing after $idzMaxTries attempts - stopping." -ForegroundColor Red
+        $rc = -3
     }
 }
 
-if ($rc -eq 0) {
+if (-not $idzReset -and $rc -ne -1) {
+    try {
+        if (Get-Command Write-iDezignRunRecord -ErrorAction SilentlyContinue) {
+            [void](Write-iDezignRunRecord -Tool 'Reset to OOBE' -Version $ScriptVersion -Status 'Failed' -Summary 'sysprep did not generalize the machine - see setuperr.log')
+        }
+    } catch { }
+}
+
+if ($idzReset) {
     Write-Host ""
-    Write-Host "  sysprep completed successfully. Machine should be shutting down now." -ForegroundColor Green
+    Write-Host "  sysprep finished and Windows reports the image as reset. Machine should be shutting down now." -ForegroundColor Green
     Write-Host "  If it's still on in 60 seconds, force a shutdown." -ForegroundColor DarkGray
+} elseif ($rc -eq -3) {
+    Write-Host ""
+    Write-Host "  THIS MACHINE WAS NOT RESET. It will boot normally with its users intact." -ForegroundColor Red
+    Write-Host "  Full logs:" -ForegroundColor Yellow
+    Write-Host "    C:\Windows\System32\Sysprep\Panther\setuperr.log" -ForegroundColor Yellow
+    Write-Host "    C:\Windows\System32\Sysprep\Panther\setupact.log" -ForegroundColor Yellow
 } elseif ($rc -eq -1) {
     Write-Host ""
     Write-Host "  sysprep TIMED OUT after 60 minutes." -ForegroundColor Red
