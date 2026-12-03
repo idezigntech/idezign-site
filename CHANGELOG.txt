@@ -5,6 +5,17 @@ No "second build" or .01 steps. Major bump (X.0) for big changes.
 The version shown in the launcher's title bar comes from "toolkitVersion" in
 iDezign_Versions.json - bump it there with every change.
 
+v4.3 - 2026-12-03 - Reset to OOBE: no more false "completed successfully"; fixes the usual blocker and retries
+  * sysprep /quiet exits with code 0 even when it fails, so the tool said
+    "sysprep completed successfully" on a machine that was never reset
+    (it booted straight back into the old user). Success is now judged by
+    Windows' own image state, not the exit code.
+  * The usual cause - an app "installed for a user, but not provisioned
+    for all users" - is read from setuperr.log, the app is removed, and
+    sysprep is run again, up to 8 attempts.
+  * Anything else: a red "THIS MACHINE WAS NOT RESET" with the lines
+    sysprep actually wrote, and a Failed entry in the run history.
+
 v4.2 - 2026-11-18 - Honest version line; launcher update check reads idezign.com
   * Every tool's startup line used to say "running the LATEST version"
     when it had only compared itself to the manifest in its own folder -
