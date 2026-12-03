@@ -48,7 +48,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 $ErrorActionPreference = 'Continue'
 
 # Version stamp - bumped when behavior changes. Shown in console banner.
-$ScriptVersion = '2026.12.03-reset-v1.3-verify-and-retry'
+$ScriptVersion = '2026.12.03-reset-v1.4-prescan-apps'
 
 $ScriptPath = $MyInvocation.MyCommand.Path
 
@@ -493,8 +493,42 @@ function Get-IdzNewErrLines {
 
 $rc = $null
 $idzReset = $false          # true once Windows reports the image as generalized
-$idzMaxTries = 8
+$idzMaxTries = 20           # v4.4: was 8; sysprep names ONE app per attempt
 $idzRemovedPkgs = @()
+
+# v4.4: clear the known blocker up front. Sysprep refuses when an app is
+# installed for a user but not provisioned for all users, and it only names
+# one such app per attempt (a real Windows 10 POS machine needed 6 attempts:
+# Lexmark Printer Home, Winget source, Cross Device, new Outlook, HP Printer
+# Control). Find every app that is installed for somebody but is not in the
+# provisioned list at all, and remove them in one pass. Frameworks, resource
+# packages, system-signed and non-removable packages are left alone. The
+# profiles are about to be wiped anyway, so nothing a user keeps is lost.
+# Apps that ARE provisioned but were updated for one user are not touched
+# here - the retry loop below still handles those one at a time.
+try {
+    Write-Host "  Looking for apps installed for one user only (sysprep blockers)..." -ForegroundColor DarkGray
+    $idzProvNames = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | ForEach-Object { [string]$_.DisplayName })
+    $idzOneUser = @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object {
+        -not $_.IsFramework -and -not $_.IsResourcePackage -and -not $_.NonRemovable -and
+        ([string]$_.SignatureKind -ne 'System') -and ($idzProvNames -notcontains [string]$_.Name)
+    })
+    if ($idzOneUser.Count -eq 0) {
+        Write-Host "  None found." -ForegroundColor DarkGray
+    } else {
+        Write-Host "  Removing $($idzOneUser.Count) app(s) before sysprep:" -ForegroundColor Yellow
+        foreach ($pkg in $idzOneUser) {
+            try {
+                Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
+                Write-Host "    - removed $($pkg.Name)" -ForegroundColor DarkGray
+            } catch {
+                Write-Host "    ! could not remove $($pkg.Name) - $($_.Exception.Message)" -ForegroundColor DarkYellow
+            }
+        }
+    }
+} catch {
+    Write-Host "  (could not pre-scan apps: $($_.Exception.Message) - sysprep will name them one at a time)" -ForegroundColor DarkYellow
+}
 for ($idzTry = 1; $idzTry -le $idzMaxTries; $idzTry++) {
     $idzSkip = 0
     try { if (Test-Path -LiteralPath $idzErrLog) { $idzSkip = @(Get-Content -LiteralPath $idzErrLog -ErrorAction Stop).Count } } catch { }
