@@ -447,7 +447,25 @@ jobs:
 
           git add dist/iDezign-Toolkit.zip dist/iDezign-Toolkit.exe
           git commit -m "chore(toolkit): rebuild zip + exe (v${{ steps.ver.outputs.version }})"
-          git push
+          # Dec 2026: a release is published as several commits a few
+          # seconds apart (CHANGELOG, toolkit page, scripts). Each starts a
+          # build; an earlier build's push is rejected once a newer commit
+          # has landed on main. That is not a failure - the newer commit's
+          # build produces and pushes the real assets - so end cleanly
+          # instead of failing (and e-mailing) on every release. Any other
+          # push error still fails the build.
+          if git push; then
+            echo "dist/ assets pushed."
+          else
+            git fetch origin main
+            if [ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]; then
+              echo "::notice title=Superseded build::main moved on while this build ran - a newer build will publish the assets. Nothing to do here."
+              echo "superseded=true" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "::error::git push failed and main has not moved - real failure."
+            exit 1
+          fi
 
       # ----------------------------------------------------------------
       # v3.2 addition: attach dist/ assets to the matching GitHub Release
@@ -463,6 +481,7 @@ jobs:
       #     if no, no-op (assets stay in dist/ waiting for the release).
       # ----------------------------------------------------------------
       - name: Attach dist/ assets to matching release (if it exists)
+        if: env.superseded != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
