@@ -31,8 +31,11 @@ on:
       - '.github/scripts/encrypt-payload.py'
       - '.github/scripts/unpack.ps1'
   workflow_dispatch:
+  # Dec 2026: 'published' only. Listing 'released' as well started TWO
+  # builds for every normal release; both uploaded the same two assets with
+  # --clobber at the same moment and one (or both) died with HTTP 404.
   release:
-    types: [published, released]
+    types: [published]
 
 permissions:
   contents: write
@@ -498,11 +501,26 @@ jobs:
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $TAG exists - uploading assets..."
-            gh release upload "$TAG" \
-              dist/iDezign-Toolkit.zip \
-              dist/iDezign-Toolkit.exe \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber
+            # Dec 2026: retry. A push build and the release build can still
+            # overlap; --clobber deletes then re-uploads, so two uploads at
+            # once can trip over each other (HTTP 404 / already exists).
+            UPLOADED=0
+            for attempt in 1 2 3 4; do
+              if gh release upload "$TAG" \
+                   dist/iDezign-Toolkit.zip \
+                   dist/iDezign-Toolkit.exe \
+                   --repo "$GITHUB_REPOSITORY" \
+                   --clobber; then
+                UPLOADED=1
+                break
+              fi
+              echo "Upload attempt $attempt failed - waiting 20s and retrying..."
+              sleep 20
+            done
+            if [ "$UPLOADED" -ne 1 ]; then
+              echo "::error::could not attach the assets to release $TAG after 4 attempts."
+              exit 1
+            fi
             echo "Assets uploaded to release $TAG:"
             gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
           else
